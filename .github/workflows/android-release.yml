@@ -1,0 +1,161 @@
+name: Android Release
+
+# Auto build + auto release, hemat menit:
+# - push ke main / tag v* / manual; perubahan dokumen saja dilewati
+# - run lama pada ref yang sama dibatalkan saat ada commit baru
+# - cache Gradle (setup-java) dan cache Rust/Cargo (hanya jika ada Cargo.toml,
+#   repo ini saat ini native C++/CMake sehingga langkah Rust dilewati)
+# - tanpa upload-artifact: APK langsung jadi aset rilis via gh CLI bawaan runner
+#
+# Signing: isi secrets berikut agar tanda tangan stabil antar-rilis:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+#   ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# Jika secrets kosong, workflow membuat keystore sementara sekali pakai
+# (APK tetap bertanda tangan, tetapi update di atas instalasi lama bisa
+# ditolak Android karena sertifikat berbeda).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".gitignore"
+      - "LICENSE"
+  workflow_dispatch:
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tentukan tag rilis
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v1.0-build${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Tag rilis: $TAG"
+
+      - name: Setup JDK 17 + cache Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            **/*.gradle*
+            gradle/wrapper/gradle-wrapper.properties
+
+      - name: Cache Rust/Cargo (hanya jika ada Cargo.toml)
+        if: hashFiles('**/Cargo.toml') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            app/src/main/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Pasang komponen Android yang belum ada saja
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKMANAGER="$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")"
+          pkgs=()
+          [ -d "$SDK/platforms/android-30" ] || pkgs+=("platforms;android-30")
+          [ -d "$SDK/build-tools/30.0.3" ] || pkgs+=("build-tools;30.0.3")
+          [ -d "$SDK/ndk/25.2.9519653" ] || pkgs+=("ndk;25.2.9519653")
+          [ -d "$SDK/cmake/3.18.1" ] || pkgs+=("cmake;3.18.1")
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            echo "Mengunduh: ${pkgs[*]}"
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "${pkgs[@]}"
+          else
+            echo "Semua komponen Android sudah tersedia, tidak ada unduhan."
+          fi
+          printf 'sdk.dir=%s\nndk.dir=%s\n' "$SDK" "$SDK/ndk/25.2.9519653" > local.properties
+          echo "ANDROID_SDK_DIR=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build APK release
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --build-cache --parallel --console=plain
+
+      - name: Tanda tangani dan verifikasi APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          UNSIGNED="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          test -n "$UNSIGNED"
+          BT="$ANDROID_SDK_DIR/build-tools/30.0.3"
+          KEYSTORE="$RUNNER_TEMP/release.jks"
+          if [ -n "$KEYSTORE_BASE64" ] || [ -n "$KEYSTORE_PASSWORD" ] || [ -n "$KEY_ALIAS" ] || [ -n "$KEY_PASSWORD" ]; then
+            if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "::error::Secrets signing belum lengkap: isi ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, dan ANDROID_KEY_PASSWORD."
+              exit 1
+            fi
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            STORE_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            ALIAS_PASS="$KEY_PASSWORD"
+            SIGNING_NOTE="Ditandatangani dengan keystore dari GitHub Secrets (stabil antar-rilis)."
+          else
+            echo "::warning::Secrets signing kosong; memakai keystore sementara sekali pakai."
+            STORE_PASS="android"
+            ALIAS="libtool"
+            ALIAS_PASS="android"
+            keytool -genkeypair -keystore "$KEYSTORE" -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$STORE_PASS" -keypass "$ALIAS_PASS" -dname "CN=Libtool, O=hozin-king, C=ID"
+            SIGNING_NOTE="PERINGATAN: ditandatangani dengan keystore sementara karena secrets signing belum diisi, sehingga sertifikat berbeda di tiap rilis dan update di atas instalasi lama bisa ditolak. Isi secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD untuk tanda tangan yang stabil."
+          fi
+          APK="Libtool-${TAG}.apk"
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ALIAS" --ks-pass "pass:$STORE_PASS" --key-pass "pass:$ALIAS_PASS" --out "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          sha256sum "$APK" > "$APK.sha256"
+          rm -f "$KEYSTORE"
+          echo "APK_FILE=$APK" >> "$GITHUB_ENV"
+          echo "SIGNING_NOTE=$SIGNING_NOTE" >> "$GITHUB_ENV"
+
+      - name: Terbitkan rilis otomatis
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Build otomatis dari commit $GITHUB_SHA (run #$GITHUB_RUN_NUMBER).
+
+          $SIGNING_NOTE
+
+          Verifikasi integritas dengan berkas .sha256 yang terlampir.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" "$APK_FILE.sha256" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" "$APK_FILE.sha256" --title "Libtool $TAG" --notes-file release-notes.md --target "$GITHUB_SHA"
+          fi
+          URL="$(gh release view "$TAG" --json url --jq .url)"
+          echo "Rilis: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Rilis terbit: $URL"
